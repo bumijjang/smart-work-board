@@ -9412,5 +9412,142 @@ async function auditStorageFiles(button) {
   anchor.parentNode.insertBefore(importBtn, anchor.nextSibling);
   anchor.parentNode.insertBefore(exportBtn, anchor.nextSibling);
 })();</script>
+<script>(function () {
+var NL = String.fromCharCode(10);
+var groups = [
+["점검·정리", [
+["storageAuditBtn", "🔎 파일 대조", "저장소 파일과 업무 기록을 비교해 어긋난 곳을 보고서로 확인합니다. 파일은 삭제하지 않습니다."],
+["orphanCleanupBtn", "🧹 미참조 파일 정리", "업무에 연결되지 않은 파일을 확인하고 선택해서 삭제합니다."]]],
+["백업·복원", [
+["backupExportBtn", "💾 백업", "업무·자료보관함 기록 전체를 JSON 파일로 저장합니다. 첨부파일 본문은 포함되지 않습니다."],
+["backupImportBtn", "♻ 복원", "백업 파일로 현재 기록을 되돌립니다. 현재 내용은 백업 시점의 내용으로 대체됩니다."]]],
+["계정 보안", [
+["__logout", "🚪 이 기기에서 로그아웃", "로그아웃하고 이 기기에 저장된 업무 사본을 지웁니다."],
+["__logoutAll", "🔒 모든 기기에서 로그아웃", "기기를 분실했을 때 사용합니다. PC·아이패드·휴대폰 모두 다시 로그인해야 합니다."]]]
+];
+var modal = document.createElement("div");
+modal.className = "modal-overlay";
+modal.id = "dataManageModal";
+modal.style.zIndex = "2350";
+var html = '<div class="modal-box attachment-action-modal-box" style="max-width:460px;max-height:88vh;overflow:auto;"><h3 style="font-size:1.08rem;color:var(--text-main);">🛠 데이터 관리</h3>';
+groups.forEach(function (g) {
+html += '<div style="font-size:.74rem;font-weight:900;color:var(--text-sub);margin-top:4px;">' + g[0] + '</div>';
+g[1].forEach(function (it) {
+html += '<button class="attachment-menu-btn dm-item" type="button" data-id="' + it[0] + '" style="flex-direction:column;align-items:flex-start;padding:10px 14px;gap:2px;"><span>' + it[1] + '</span><span style="font-size:.72rem;font-weight:600;color:var(--text-sub);text-align:left;">' + it[2] + '</span></button>';
+var el = document.getElementById(it[0]);
+if (el) el.style.display = "none";
+});
+});
+html += '<button class="attachment-menu-btn dm-close" type="button">닫기</button></div>';
+modal.innerHTML = html;
+document.body.appendChild(modal);
+
+async function doLogout(all) {
+var msg = all ? "이 계정으로 로그인된 모든 기기에서 로그아웃합니다." : "이 기기에서 로그아웃합니다.";
+if (!confirm(msg + NL + "이 기기에 저장된 업무 사본도 지웁니다. 계속할까요?")) return;
+try {
+if (cloudReady) {
+if (cloudSaveTimer) { clearTimeout(cloudSaveTimer); cloudSaveTimer = null; }
+await saveCloudBoard();
+}
+} catch (e) { console.warn(e); }
+cloudReady = false;
+try { await sb.auth.signOut({ scope: all ? "global" : "local" }); } catch (e) { console.warn(e); }
+["SMART_BOARD_TASKS_DATA", "SMART_BOARD_META_V3", "SMART_BOARD_TASK_DETAILS_UI_STATE_V1", "app_board_title"].forEach(function (k) {
+try { localStorage.removeItem(k); } catch (e) {}
+});
+location.reload();
+}
+
+modal.addEventListener("click", function (ev) {
+var t = ev.target;
+var item = t.closest ? t.closest(".dm-item") : null;
+if (t === modal || (t.classList && t.classList.contains("dm-close"))) { modal.style.display = "none"; return; }
+if (!item) return;
+var id = item.getAttribute("data-id");
+modal.style.display = "none";
+if (id === "__logout") { doLogout(false); return; }
+if (id === "__logoutAll") { doLogout(true); return; }
+var target = document.getElementById(id);
+if (target) target.click();
+});
+
+var btn = document.createElement("button");
+btn.className = "btn-refresh";
+btn.type = "button";
+btn.id = "dataManageBtn";
+btn.title = "파일 점검·백업·복원·로그아웃";
+btn.textContent = "🛠 데이터 관리";
+btn.addEventListener("click", function () { modal.style.display = "flex"; });
+var ref = document.getElementById("boardLayoutSettingsButton");
+if (ref && ref.parentNode) ref.parentNode.insertBefore(btn, ref);
+else { var bg = document.querySelector(".btn-group"); if (bg) bg.appendChild(btn); }
+})();</script>
+<script>/* referenceSearchUpgrade */
+(function () {
+if (typeof renderReferenceLibrary !== "function" || typeof getFilteredReferenceItems !== "function") return;
+function norm(v) { return normalizeUnifiedSearchText(v); }
+function filesText(item) { return (Array.isArray(item.files) ? item.files : []).map(function (f) { return f.name; }).join(" "); }
+function tokensOf() {
+var el = document.getElementById("referenceSearchInput");
+var q = norm(el ? el.value : "");
+return q ? q.split(" ") : [];
+}
+function esc(v) { return escapeHtml(v); }
+
+getFilteredReferenceItems = function () {
+var tokens = tokensOf();
+var catEl = document.getElementById("referenceCategoryFilter");
+var category = catEl ? catEl.value : "all";
+return (boardMeta.referenceFiles || [])
+.map(function (item, index) { return { item: item, index: index }; })
+.filter(function (e) {
+if (category !== "all" && e.item.category !== category) return false;
+if (!tokens.length) return true;
+var hay = norm([e.item.title, e.item.category, e.item.memo, filesText(e.item)].join(" "));
+return tokens.every(function (t) { return hay.indexOf(t) >= 0; });
+})
+.sort(function (a, b) {
+var ao = Number(a.item.sortOrder), bo = Number(b.item.sortOrder);
+if (isFinite(ao) && isFinite(bo) && ao !== bo) return ao - bo;
+return a.index - b.index;
+});
+};
+
+var origRender = renderReferenceLibrary;
+renderReferenceLibrary = function () {
+origRender();
+var list = document.getElementById("referenceList");
+if (!list) return;
+var tokens = tokensOf();
+var cats = getReferenceCategories();
+Array.prototype.forEach.call(list.querySelectorAll(".reference-item"), function (card) {
+if (card.querySelector(".reference-inline-edit-row")) return;
+var titleEl = card.querySelector(".reference-title-inline");
+var wrap = card.querySelector(".reference-files-wrap");
+if (!titleEl || !wrap) return;
+var raw = String(titleEl.getAttribute("onblur") || "").split("(");
+if (raw.length < 2) return;
+var idx = Number(raw[1].split(",")[0]);
+var item = boardMeta.referenceFiles[idx];
+if (!item) return;
+var opts = cats.map(function (c) { return '<option value="' + esc(c) + '"' + (c === item.category ? ' selected' : '') + '>' + esc(c) + '</option>'; }).join("");
+var hits = "";
+if (tokens.length) {
+var fields = [["자료명", item.title], ["분류", item.category], ["메모", item.memo], ["파일명", filesText(item)]];
+var labels = fields.filter(function (f) { var h = norm(f[1]); return tokens.some(function (t) { return h.indexOf(t) >= 0; }); }).map(function (f) { return f[0]; });
+if (labels.length) hits = '<div class="reference-inline-help">검색어 일치: ' + labels.join(" · ") + '</div>';
+}
+wrap.insertAdjacentHTML("beforebegin",
+'<div class="reference-inline-edit-row">' +
+'<div class="reference-inline-field"><span class="reference-inline-label">분류</span><select class="reference-category-inline" onchange="saveReferenceInlineCategory(' + idx + ', this)">' + opts + '</select></div>' +
+'<div class="reference-inline-field"><span class="reference-inline-label">메모 (검색에 사용됩니다)</span><textarea class="reference-memo-inline" maxlength="500" placeholder="용도·키워드·관련 업무를 적어 두면 찾기 쉽습니다." onfocus="this.dataset.originalValue=this.value" onblur="saveReferenceInlineMemo(' + idx + ', this)">' + esc(item.memo || "") + '</textarea></div>' +
+'</div>' + hits);
+});
+};
+
+var si = document.getElementById("referenceSearchInput");
+if (si) si.placeholder = "🔎 자료명·분류·메모·파일명 (띄어쓰기로 여러 단어 검색)";
+})();</script>
 </body>
 </html>
