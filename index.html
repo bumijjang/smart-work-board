@@ -7605,15 +7605,49 @@ async function saveCloudBoard() {
       }
     }
 
-    function removeTask(id) {
-      if (confirm('진짜 삭제 할끄에용?')) {
-        tasksData = tasksData.filter(t => t.id !== id);
-        openSubtaskTaskIds.delete(id);
-        openAttachmentTaskIds.delete(id);
-        persistTaskDetailsUiState();
-        saveAll();
+    async function removeTask(id) {
+  if (!confirm('진짜 삭제 할끄에용?')) return;
+
+  const task = tasksData.find(t => t.id === id);
+  const paths = task && Array.isArray(task.files)
+    ? task.files.map(file => file && file.path).filter(Boolean)
+    : [];
+
+  /* 첨부파일이 있으면 Storage에서 먼저 삭제 (100개씩 나누어 처리) */
+  if (paths.length > 0) {
+    setCloudSyncStatus("syncing", "☁ 첨부파일 삭제 중...");
+
+    for (let i = 0; i < paths.length; i += 100) {
+      const { error } = await sb.storage
+        .from("attachments")
+        .remove(paths.slice(i, i + 100));
+
+      if (error) {
+        console.error("업무 첨부파일 삭제 오류:", error);
+        alert("첨부파일 삭제에 실패하여 업무를 삭제하지 않았습니다.");
+        setCloudSyncStatus("error", "☁ 파일 삭제 실패");
+        return;
       }
     }
+  }
+
+  tasksData = tasksData.filter(t => t.id !== id);
+  openSubtaskTaskIds.delete(id);
+  openAttachmentTaskIds.delete(id);
+  persistTaskDetailsUiState();
+  saveAll();
+
+  if (paths.length > 0) {
+    if (cloudReady) {
+      if (cloudSaveTimer) {
+        clearTimeout(cloudSaveTimer);
+        cloudSaveTimer = null;
+      }
+      await saveCloudBoard();
+    }
+    await refreshStorageUsage();
+  }
+}
 
 /* ========================================================
    7. 파일 첨부/다운로드/삭제
@@ -9127,5 +9161,213 @@ async function auditStorageFiles(button) {
 
 </script>
   
+<script>(function () {
+  "use strict";
+  var NL = String.fromCharCode(10);
+  var MIN_AGE_MS = 3600000;
+  var groups = [];
+  var modal = null;
+
+  async function fetchCloudRefs(user) {
+    var res = await sb.from("board_state").select("tasks").eq("user_id", user.id).maybeSingle();
+    if (res.error || !res.data) throw (res.error || new Error("클라우드 업무 데이터를 읽지 못했습니다."));
+    var rows = Array.isArray(res.data.tasks) ? res.data.tasks : [];
+    var paths = new Set();
+    var taskIds = new Set();
+    rows.forEach(function (row) {
+      if (!row) return;
+      if (row._type === "board_meta" || row.id === "__SMART_BOARD_META_V3__") {
+        (row.referenceFiles || []).forEach(function (item) {
+          ((item && item.files) || []).forEach(function (f) { if (f && f.path) paths.add(String(f.path)); });
+          if (item && item.path) paths.add(String(item.path));
+        });
+        return;
+      }
+      if (row.id) taskIds.add(String(row.id));
+      (Array.isArray(row.files) ? row.files : []).forEach(function (f) { if (f && f.path) paths.add(String(f.path)); });
+    });
+    return { paths: paths, taskIds: taskIds };
+  }
+
+  async function scan() {
+    var u = await sb.auth.getUser();
+    var user = u.data && u.data.user;
+    if (!user) throw new Error("로그인이 필요합니다.");
+    var results = await Promise.all([listStorageAuditFiles(user.id), fetchCloudRefs(user)]);
+    var files = results[0];
+    var ref = results[1];
+    var now = Date.now();
+    var map = {};
+    files.forEach(function (f) {
+      if (ref.paths.has(f.path)) return;
+      var created = Date.parse(f.createdAt || "") || 0;
+      if (created && now - created < MIN_AGE_MS) return;
+      var parts = f.path.split("/");
+      var key = parts.length > 3 ? parts[1] + "/" + parts[2] : (parts.length > 2 ? parts[1] : "(루트)");
+      if (!map[key]) {
+        map[key] = { folder: key, files: [], bytes: 0, alive: ref.taskIds.has(key), isRef: key.indexOf("__reference__") === 0 };
+      }
+      map[key].files.push(f);
+      map[key].bytes += f.size;
+    });
+    return Object.keys(map).map(function (k) { return map[k]; }).sort(function (a, b) { return b.bytes - a.bytes; });
+  }
+
+  function folderLabel(g) {
+    if (g.folder.indexOf("task_") === 0) {
+      var ms = Number(g.folder.slice(5));
+      if (ms > 0) return new Date(ms).toLocaleDateString("ko-KR") + " 생성 업무 (" + g.folder + ")";
+    }
+    return g.folder;
+  }
+  function fileDate(f) {
+    var t = Date.parse(f.createdAt || "");
+    return t ? new Date(t).toLocaleDateString("ko-KR") : "-";
+  }
+  function extOf(name) {
+    var i = String(name).lastIndexOf(".");
+    return i >= 0 ? String(name).slice(i + 1).toUpperCase() : "파일";
+  }
+
+  function updateSummary() {
+    var all = 0, allBytes = 0, sel = 0, selBytes = 0;
+    groups.forEach(function (g) { all += g.files.length; allBytes += g.bytes; });
+    Array.prototype.forEach.call(modal.querySelectorAll("input.oc-file:checked"), function (b) {
+      sel++; selBytes += Number(b.getAttribute("data-size")) || 0;
+    });
+    modal.querySelector(".oc-summary").textContent =
+      "미참조 파일 " + all + "개 · " + formatStorageBytes(allBytes) + " / 선택 " + sel + "개 · " + formatStorageBytes(selBytes);
+  }
+
+  function render() {
+    var body = modal.querySelector(".oc-body");
+    if (!groups.length) {
+      body.innerHTML = '<div class="unified-search-empty">정리할 미참조 파일이 없습니다.</div>';
+      updateSummary();
+      return;
+    }
+    var html = "";
+    groups.forEach(function (g, gi) {
+      var badge = g.isRef ? "자료보관함 폴더" : (g.alive ? "업무 카드 있음 · 파일 기록만 누락" : "업무 카드 삭제됨");
+      html += '<article class="unified-search-result-card">' +
+        '<div style="display:flex;align-items:center;gap:8px;">' +
+        '<input class="oc-group" type="checkbox" style="width:18px;height:18px;flex:0 0 18px;" data-g="' + gi + '">' +
+        '<div style="flex:1;min-width:0;"><div class="unified-search-result-title">' + escapeHtml(folderLabel(g)) + '</div>' +
+        '<div class="unified-search-result-meta" style="margin:4px 0 0;"><span class="unified-search-badge">' + badge + '</span>' +
+        '<span class="unified-search-badge">' + g.files.length + '개 · ' + formatStorageBytes(g.bytes) + '</span></div></div></div>';
+      g.files.forEach(function (f) {
+        html += '<div style="display:flex;align-items:center;gap:8px;padding:5px 0;border-top:1px solid var(--divider-color);">' +
+          '<input class="oc-file" type="checkbox" style="width:18px;height:18px;flex:0 0 18px;" data-g="' + gi + '" data-path="' + escapeHtml(f.path) + '" data-size="' + f.size + '">' +
+          '<span class="unified-search-badge">' + escapeHtml(extOf(f.name)) + '</span>' +
+          '<span style="flex:1;min-width:0;font-size:.78rem;color:var(--text-sub);">' + fileDate(f) + ' 등록 · ' + formatStorageBytes(f.size) + '</span>' +
+          '<button class="unified-search-location-btn oc-view" type="button" data-path="' + escapeHtml(f.path) + '" data-name="' + escapeHtml(f.name) + '">보기</button></div>';
+      });
+      html += '</article>';
+    });
+    body.innerHTML = html;
+    updateSummary();
+  }
+
+  async function deleteSelected() {
+    var paths = [];
+    var bytes = 0;
+    Array.prototype.forEach.call(modal.querySelectorAll("input.oc-file:checked"), function (b) {
+      paths.push(b.getAttribute("data-path"));
+      bytes += Number(b.getAttribute("data-size")) || 0;
+    });
+    if (!paths.length) { alert("삭제할 파일을 선택하세요."); return; }
+    if (!confirm("선택한 미참조 파일 " + paths.length + "개 (" + formatStorageBytes(bytes) + ")를 영구 삭제합니다." + NL + "삭제 후에는 복구할 수 없습니다." + NL + NL + "진행할까요?")) return;
+    setCloudSyncStatus("syncing", "☁ 미참조 파일 삭제 중...");
+    try {
+      var fresh = await scan();
+      var still = new Set();
+      fresh.forEach(function (g) { g.files.forEach(function (f) { still.add(f.path); }); });
+      var target = paths.filter(function (p) { return still.has(p); });
+      var skipped = paths.length - target.length;
+      for (var i = 0; i < target.length; i += 100) {
+        var r = await sb.storage.from("attachments").remove(target.slice(i, i + 100));
+        if (r.error) throw r.error;
+      }
+      groups = await scan();
+      render();
+      await refreshStorageUsage();
+      setCloudSyncStatus("synced", "☁ 미참조 파일 정리 완료");
+      alert("삭제 완료: " + target.length + "개" + (skipped ? NL + "그 사이 업무보드에 연결된 " + skipped + "개는 삭제하지 않았습니다." : ""));
+    } catch (e) {
+      console.error("미참조 파일 삭제 오류:", e);
+      setCloudSyncStatus("error", "☁ 미참조 파일 삭제 실패");
+      alert("삭제에 실패했습니다." + NL + (e && e.message ? e.message : String(e)));
+    }
+  }
+
+  async function openCleanup() {
+    ensureModal();
+    modal.style.display = "flex";
+    var body = modal.querySelector(".oc-body");
+    body.innerHTML = '<div class="unified-search-empty">Storage와 업무보드의 최신 클라우드 기록을 대조하는 중입니다...</div>';
+    try {
+      groups = await scan();
+      render();
+    } catch (e) {
+      console.error(e);
+      body.innerHTML = '<div class="unified-search-empty">조회에 실패했습니다. ' + escapeHtml(e && e.message ? e.message : String(e)) + '</div>';
+    }
+  }
+
+  function ensureModal() {
+    if (modal) return;
+    modal = document.createElement("div");
+    modal.className = "modal-overlay";
+    modal.id = "orphanCleanupModal";
+    modal.style.zIndex = "2400";
+    modal.innerHTML = '<div class="modal-box unified-search-modal-box">' +
+      '<div class="unified-search-header"><div><div class="unified-search-title">🧹 미참조 파일 정리</div>' +
+      '<div class="unified-search-desc">Storage에는 있으나 업무보드 최신 기록에 없는 파일입니다. 파일명은 저장 시 임의 이름으로 바뀌어 있으니 [보기]로 내용을 확인한 뒤 선택하세요. 삭제하면 복구할 수 없습니다.</div></div>' +
+      '<button class="btn-sync oc-close" type="button">닫기</button></div>' +
+      '<div class="unified-search-filters"><button class="unified-search-filter oc-dead" type="button">업무 카드 삭제된 폴더 모두 선택</button>' +
+      '<button class="unified-search-filter oc-none" type="button">선택 해제</button>' +
+      '<button class="unified-search-filter oc-rescan" type="button">다시 조회</button>' +
+      '<button class="btn-del-card oc-delete" type="button">선택 파일 영구 삭제</button></div>' +
+      '<div class="unified-search-summary oc-summary"></div><div class="unified-search-results oc-body"></div></div>';
+    document.body.appendChild(modal);
+
+    modal.addEventListener("change", function (ev) {
+      var t = ev.target;
+      if (t.classList.contains("oc-group")) {
+        var gi = t.getAttribute("data-g");
+        Array.prototype.forEach.call(modal.querySelectorAll('input.oc-file[data-g="' + gi + '"]'), function (b) { b.checked = t.checked; });
+      }
+      updateSummary();
+    });
+    modal.addEventListener("click", function (ev) {
+      var t = ev.target;
+      if (t.classList.contains("oc-close") || t === modal) { modal.style.display = "none"; return; }
+      if (t.classList.contains("oc-view")) { openStorageFileInNewTab(t.getAttribute("data-path"), t.getAttribute("data-name"), "파일"); return; }
+      if (t.classList.contains("oc-delete")) { deleteSelected(); return; }
+      if (t.classList.contains("oc-rescan")) { openCleanup(); return; }
+      if (t.classList.contains("oc-none")) {
+        Array.prototype.forEach.call(modal.querySelectorAll("input[type=checkbox]"), function (b) { b.checked = false; });
+        updateSummary(); return;
+      }
+      if (t.classList.contains("oc-dead")) {
+        groups.forEach(function (g, gi) {
+          if (g.alive || g.isRef) return;
+          Array.prototype.forEach.call(modal.querySelectorAll('input[data-g="' + gi + '"]'), function (b) { b.checked = true; });
+        });
+        updateSummary();
+      }
+    });
+  }
+
+  var anchor = document.getElementById("storageAuditBtn");
+  var btn = document.createElement("button");
+  btn.className = "btn-refresh";
+  btn.type = "button";
+  btn.id = "orphanCleanupBtn";
+  btn.title = "Storage에만 있고 업무보드에 없는 파일을 확인하고 선택 삭제";
+  btn.textContent = "🧹 미참조 정리";
+  btn.addEventListener("click", openCleanup);
+  if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(btn, anchor.nextSibling);
+})();</script>
 </body>
 </html>
