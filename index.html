@@ -3014,6 +3014,14 @@ body.theme-soul .btn-layout-settings {
 </div>
 
 <button class="btn-refresh"
+        id="storageAuditBtn"
+        type="button"
+        title="서버 Storage 파일과 업무보드 기록을 비교합니다. 파일은 삭제하지 않습니다."
+        onclick="auditStorageFiles(this)">
+    🔎 파일 대조
+</button>
+
+<button class="btn-refresh"
         id="refreshBoardBtn"
         type="button"
         title="PC F5와 같이 업무보드 전체 새로고침"
@@ -4459,14 +4467,20 @@ async function getStorageFolderBytes(folderPath) {
 
 
 /*
-   1) board_state 기록 기준 용량을 즉시 표시
-   2) Storage 실제 파일 목록 조회 성공 시 실제값으로 보정
+   Storage 실제 파일 목록을 기준으로만 용량을 표시합니다.
+   업무보드 메타데이터 합계를 먼저 표시하면 숫자가 크게 점프할 수 있어
+   조회 중에는 '계산 중'으로 표시하고 실제 조회 결과만 표시합니다.
 */
 async function refreshStorageUsage() {
-    updateStorageUsageDisplay(
-        getTrackedAttachmentBytes(),
-        "업무보드 기록 기준"
-    );
+    const textEl = document.getElementById("storageUsageText");
+    const percentEl = document.getElementById("storageUsagePercent");
+    const meterEl = document.getElementById("storageMeterFill");
+    const box = document.getElementById("storageUsageBox");
+
+    if (textEl) textEl.innerText = "📦 Storage 용량 계산 중...";
+    if (percentEl) percentEl.innerText = "-";
+    if (meterEl) meterEl.style.width = "0%";
+    if (box) box.title = "Supabase Storage 실제 파일 목록 조회 중";
 
     try {
         const {
@@ -4475,11 +4489,11 @@ async function refreshStorageUsage() {
         } = await sb.auth.getUser();
 
         if (userError || !user) {
+            if (textEl) textEl.innerText = "📦 로그인 후 용량 확인";
             return;
         }
 
-        const actualBytes =
-            await getStorageFolderBytes(user.id);
+        const actualBytes = await getStorageFolderBytes(user.id);
 
         updateStorageUsageDisplay(
             actualBytes,
@@ -4487,10 +4501,11 @@ async function refreshStorageUsage() {
         );
 
     } catch (error) {
-        console.warn(
-            "Storage 실제 사용량 조회 실패 - 업무보드 기록 기준으로 표시:",
-            error
-        );
+        console.warn("Storage 실제 사용량 조회 실패:", error);
+        if (textEl) textEl.innerText = "📦 Storage 용량 조회 실패";
+        if (percentEl) percentEl.innerText = "-";
+        if (meterEl) meterEl.style.width = "0%";
+        if (box) box.title = "Storage 용량을 조회하지 못했습니다. 네트워크와 Storage 권한을 확인하세요.";
     }
 }
 
@@ -8855,6 +8870,199 @@ document.addEventListener('DOMContentLoaded', function(){
     );
 
 })();
+
+
+/* ========================================================
+   Storage 파일 대조 (읽기 전용)
+   서버 파일과 업무보드의 첨부파일 경로를 비교하며 파일을 삭제하지 않습니다.
+======================================================== */
+async function listStorageAuditFiles(folderPath) {
+    const PAGE_SIZE = 1000;
+    const result = [];
+    let offset = 0;
+
+    while (true) {
+        const { data, error } = await sb.storage
+            .from("attachments")
+            .list(folderPath, {
+                limit: PAGE_SIZE,
+                offset,
+                sortBy: { column: "name", order: "asc" }
+            });
+
+        if (error) throw error;
+        const items = Array.isArray(data) ? data : [];
+
+        for (const item of items) {
+            const path = folderPath ? folderPath + "/" + item.name : item.name;
+            const isFolder = item.id === null && item.metadata === null;
+
+            if (isFolder) {
+                result.push(...await listStorageAuditFiles(path));
+            } else {
+                result.push({
+                    path,
+                    name: item.name || "",
+                    size: Number(item.metadata && item.metadata.size) || 0,
+                    createdAt: item.created_at || "",
+                    updatedAt: item.updated_at || ""
+                });
+            }
+        }
+
+        if (items.length < PAGE_SIZE) break;
+        offset += PAGE_SIZE;
+    }
+
+    return result;
+}
+
+function getStorageAuditBoardReferences() {
+    const refs = [];
+
+    const addFiles = (files, source) => {
+        (Array.isArray(files) ? files : []).forEach(file => {
+            if (!file || !file.path) return;
+            refs.push({
+                path: String(file.path).replace(/^\/+|\/+$/g, ""),
+                name: String(file.name || "첨부파일"),
+                size: Number(file.size) || 0,
+                source
+            });
+        });
+    };
+
+    (Array.isArray(tasksData) ? tasksData : []).forEach(task => {
+        addFiles(task.files, "업무: " + String(task.title || task.name || task.id || "제목 없음"));
+    });
+
+    const refsLibrary = boardMeta && Array.isArray(boardMeta.referenceFiles)
+        ? boardMeta.referenceFiles : [];
+    refsLibrary.forEach(item => {
+        addFiles(item && item.files, "자료보관함: " + String(item && (item.title || item.name || item.id) || "제목 없음"));
+    });
+
+    return refs;
+}
+
+function downloadStorageAuditReport(rows) {
+    const csvCell = value => '"' + String(value == null ? "" : value).replace(/"/g, '""') + '"';
+    const csvRows = [["분류", "파일명", "경로", "용량(bytes)", "업무보드 참조 위치", "비고"]];
+    rows.forEach(row => csvRows.push([
+        row.status, row.name, row.path, row.size, row.source || "", row.note || ""
+    ]));
+
+    const blob = new Blob(["\uFEFF" + csvRows.map(row => row.map(csvCell).join(",")).join("\r\n")], {
+        type: "text/csv;charset=utf-8"
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "Storage_파일대조_보고서_" + new Date().toISOString().slice(0, 10) + ".csv";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+async function auditStorageFiles(button) {
+    const originalText = button ? button.innerText : "🔎 파일 대조";
+    if (button) {
+        button.disabled = true;
+        button.innerText = "🔎 대조 중...";
+    }
+
+    try {
+        const { data, error: authError } = await sb.auth.getUser();
+        const user = data && data.user;
+        if (authError || !user) {
+            alert("먼저 업무보드에 로그인해 주세요.");
+            return;
+        }
+
+        setCloudSyncStatus("syncing", "☁ Storage 파일 대조 중...");
+        const [storageFiles, boardRefs] = await Promise.all([
+            listStorageAuditFiles(user.id),
+            Promise.resolve(getStorageAuditBoardReferences())
+        ]);
+
+        const storageByPath = new Map(storageFiles.map(file => [file.path, file]));
+        const refsByPath = new Map();
+        boardRefs.forEach(ref => {
+            if (!refsByPath.has(ref.path)) refsByPath.set(ref.path, []);
+            refsByPath.get(ref.path).push(ref);
+        });
+
+        const rows = [];
+        boardRefs.forEach(ref => {
+            if (!storageByPath.has(ref.path)) {
+                rows.push({
+                    status: "업무보드 참조 파일 없음",
+                    name: ref.name,
+                    path: ref.path,
+                    size: ref.size,
+                    source: (refsByPath.get(ref.path) || []).map(item => item.source).join(" | "),
+                    note: "업무보드 기록에는 경로가 있으나 Storage 목록에서 찾지 못함"
+                });
+            }
+        });
+
+        storageFiles.forEach(file => {
+            if (!refsByPath.has(file.path)) {
+                rows.push({
+                    status: "업무보드 미참조 파일",
+                    name: file.name,
+                    path: file.path,
+                    size: file.size,
+                    source: "",
+                    note: "Storage에는 있으나 현재 업무보드 데이터에서 경로를 찾지 못함. 불필요한 파일이라고 단정할 수 없음."
+                });
+            }
+        });
+
+        refsByPath.forEach((refs, path) => {
+            if (refs.length > 1) {
+                const stored = storageByPath.get(path);
+                rows.push({
+                    status: "중복 참조 경로",
+                    name: stored ? stored.name : refs[0].name,
+                    path,
+                    size: stored ? stored.size : refs[0].size,
+                    source: refs.map(item => item.source).join(" | "),
+                    note: "같은 Storage 경로가 업무보드 여러 위치에서 참조됨. 실제 파일 중복 저장과는 다름."
+                });
+            }
+        });
+
+        downloadStorageAuditReport(rows);
+
+        const orphanRows = rows.filter(row => row.status === "업무보드 미참조 파일");
+        const missingRows = rows.filter(row => row.status === "업무보드 참조 파일 없음");
+        const duplicateRows = rows.filter(row => row.status === "중복 참조 경로");
+        const orphanBytes = orphanRows.reduce((sum, row) => sum + (Number(row.size) || 0), 0);
+
+        alert(
+            "파일 대조가 완료되었습니다.\n\n" +
+            "Storage 파일 수: " + storageFiles.length + "개\n" +
+            "업무보드 고유 참조 경로: " + refsByPath.size + "개\n" +
+            "업무보드 미참조 파일: " + orphanRows.length + "개 (" + formatStorageBytes(orphanBytes) + ")\n" +
+            "참조 경로의 파일 누락: " + missingRows.length + "개\n" +
+            "중복 참조 경로: " + duplicateRows.length + "개\n\n" +
+            "CSV 보고서를 다운로드했습니다. 파일은 삭제하지 않았습니다."
+        );
+        setCloudSyncStatus("synced", "☁ 파일 대조 완료");
+    } catch (error) {
+        console.error("Storage 파일 대조 실패:", error);
+        alert("파일 대조에 실패했습니다.\n" + (error && error.message ? error.message : String(error)));
+        setCloudSyncStatus("error", "☁ 파일 대조 실패");
+    } finally {
+        if (button) {
+            button.disabled = false;
+            button.innerText = originalText;
+        }
+    }
+}
+
 </script>
   
 </body>
