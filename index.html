@@ -9549,5 +9549,96 @@ wrap.insertAdjacentHTML("beforebegin",
 var si = document.getElementById("referenceSearchInput");
 if (si) si.placeholder = "🔎 자료명·분류·메모·파일명 (띄어쓰기로 여러 단어 검색)";
 })();</script>
+<script>(function () {
+var NL = String.fromCharCode(10);
+var MIN_LEN = 12;
+function $(id) { return document.getElementById(id); }
+var ids = ["pwCurrent", "pwNew", "pwConfirm"];
+var fieldStyle = "width:100%;padding:12px;border-radius:8px;border:1px solid var(--border-color);background:var(--input-bg);color:var(--text-main);font-size:16px;outline:none;";
+function field(id, label, ac) {
+return '<div class="setting-field"><label for="' + id + '">' + label + '</label><input id="' + id + '" type="password" autocomplete="' + ac + '" style="' + fieldStyle + '"></div>';
+}
+var overlay = document.createElement("div");
+overlay.className = "modal-overlay";
+overlay.id = "passwordChangeModal";
+overlay.style.zIndex = "2450";
+overlay.innerHTML = '<div class="modal-box" style="max-width:440px;max-height:92vh;overflow:auto;"><h3 style="font-size:1.1rem;color:var(--text-main);">🔑 비밀번호 변경</h3>' +
+'<div style="font-size:.78rem;color:var(--text-sub);line-height:1.55;">' + MIN_LEN + '자 이상(14자 이상 권장)으로, 다른 사이트에서 쓰지 않는 비밀번호를 만드세요. 비밀번호 관리자 사용을 권장합니다.</div>' +
+field("pwCurrent", "현재 비밀번호", "current-password") + field("pwNew", "새 비밀번호", "new-password") + field("pwConfirm", "새 비밀번호 확인", "new-password") +
+'<label style="display:flex;align-items:center;gap:8px;font-size:.82rem;color:var(--text-sub);"><input id="pwShow" type="checkbox" style="width:18px;height:18px;"> 비밀번호 표시</label>' +
+'<div id="pwMsg" style="min-height:20px;font-size:.82rem;line-height:1.45;color:var(--alert-red);"></div>' +
+'<div style="display:flex;justify-content:flex-end;gap:8px;"><button class="btn-sync" type="button" id="pwCancel">취소</button><button class="btn-new-task" type="button" id="pwSubmit">비밀번호 변경</button></div></div>';
+document.body.appendChild(overlay);
+
+function setMsg(text) { $("pwMsg").textContent = text || ""; }
+function openDialog() {
+ids.forEach(function (i) { $(i).value = ""; $(i).type = "password"; });
+$("pwShow").checked = false;
+setMsg("");
+overlay.style.display = "flex";
+setTimeout(function () { $("pwCurrent").focus(); }, 50);
+}
+function closeDialog() {
+ids.forEach(function (i) { $(i).value = ""; });
+overlay.style.display = "none";
+}
+$("pwShow").addEventListener("change", function () {
+var t = this.checked ? "text" : "password";
+ids.forEach(function (i) { $(i).type = t; });
+});
+$("pwCancel").addEventListener("click", closeDialog);
+
+var busy = false;
+$("pwSubmit").addEventListener("click", async function () {
+if (busy) return;
+var btn = this;
+var cur = $("pwCurrent").value, nw = $("pwNew").value, cf = $("pwConfirm").value;
+if (!cur || !nw || !cf) { setMsg("세 칸을 모두 입력하세요."); return; }
+if (nw.length < MIN_LEN) { setMsg("새 비밀번호는 " + MIN_LEN + "자 이상이어야 합니다."); return; }
+if (nw !== cf) { setMsg("새 비밀번호와 확인 값이 다릅니다."); return; }
+if (nw === cur) { setMsg("현재 비밀번호와 다른 비밀번호를 입력하세요."); return; }
+busy = true;
+btn.disabled = true;
+btn.textContent = "변경 중...";
+setMsg("");
+try {
+var u = await sb.auth.getUser();
+var user = u.data && u.data.user;
+if (!user || !user.email) throw new Error("로그인 정보를 확인할 수 없습니다.");
+var chk = await sb.auth.signInWithPassword({ email: user.email, password: cur });
+if (chk.error) { setMsg("현재 비밀번호가 올바르지 않습니다."); return; }
+var res = await sb.auth.updateUser({ password: nw });
+if (res.error) { setMsg("변경에 실패했습니다: " + res.error.message); return; }
+closeDialog();
+alert("비밀번호가 변경되었습니다." + NL + NL + "다른 기기(PC·아이패드·휴대폰)는 기존 로그인이 유지됩니다." + NL + "분실 등이 걱정되면 [데이터 관리 → 모든 기기에서 로그아웃]을 실행하세요." + NL + "다음 로그인부터 새 비밀번호를 사용합니다.");
+} catch (e) {
+console.error(e);
+setMsg("오류가 발생했습니다: " + (e && e.message ? e.message : String(e)));
+} finally {
+busy = false;
+btn.disabled = false;
+btn.textContent = "비밀번호 변경";
+}
+});
+
+var menu = document.querySelector("#dataManageModal .modal-box");
+var entry = document.createElement("button");
+entry.type = "button";
+entry.id = "pwChangeMenuBtn";
+if (menu) {
+entry.className = "attachment-menu-btn dm-item";
+entry.setAttribute("data-id", "__password");
+entry.style.cssText = "flex-direction:column;align-items:flex-start;padding:10px 14px;gap:2px;";
+entry.innerHTML = '<span>🔑 비밀번호 변경</span><span style="font-size:.72rem;font-weight:600;color:var(--text-sub);text-align:left;">현재 비밀번호를 확인한 뒤 새 비밀번호로 바꿉니다.</span>';
+var anchor = menu.querySelector('[data-id="__logout"]') || menu.querySelector(".dm-close");
+menu.insertBefore(entry, anchor);
+} else {
+entry.className = "btn-refresh";
+entry.textContent = "🔑 비밀번호";
+var bg = document.querySelector(".btn-group");
+if (bg) bg.appendChild(entry);
+}
+entry.addEventListener("click", openDialog);
+})();</script>
 </body>
 </html>
