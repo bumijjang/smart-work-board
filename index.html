@@ -4826,6 +4826,7 @@ async function loadCloudBoard() {
     */
     if (data) {
 
+        cloudKnownUpdatedAt = data.updated_at || null;
         applyCloudBoardPayload(
             Array.isArray(data.tasks)
                 ? data.tasks
@@ -4886,85 +4887,99 @@ async function loadCloudBoard() {
    클라우드 업무 데이터 저장
 ======================================================== */
 
-async function saveCloudBoard() {
+let cloudKnownUpdatedAt = null;
+let cloudConflict = false;
 
-    if (!cloudReady) {
+function handleCloudConflict() {
+    cloudConflict = true;
+    if (cloudSaveTimer) {
+        clearTimeout(cloudSaveTimer);
+        cloudSaveTimer = null;
+    }
+    setCloudSyncStatus("error", "☁ 다른 기기에서 변경됨 · 새로고침 필요");
+}
+
+async function saveCloudBoard() {
+    if (!cloudReady || cloudConflict) {
         return;
     }
 
+    setCloudSyncStatus("syncing", "☁ 저장 중...");
 
-    setCloudSyncStatus(
-        "syncing",
-        "☁ 저장 중..."
-    );
-
-
-    const {
-        data: { user },
-        error: userError
-    } = await sb.auth.getUser();
-
+    const { data: { user }, error: userError } = await sb.auth.getUser();
 
     if (userError || !user) {
-
-        console.error(
-            "사용자 확인 오류:",
-            userError
-        );
-
-        setCloudSyncStatus(
-            "error",
-            "☁ 로그인 필요"
-        );
-
+        console.error("사용자 확인 오류:", userError);
+        setCloudSyncStatus("error", "☁ 로그인 필요");
         return;
     }
 
+    const nowIso = new Date().toISOString();
+    const row = {
+        title: document.getElementById("mainAppTitle").innerText.trim(),
+        tasks: buildCloudTasksPayload(),
+        updated_at: nowIso
+    };
 
-    const title =
-        document.getElementById(
-            "mainAppTitle"
-        ).innerText.trim();
+    let result;
 
+    if (cloudKnownUpdatedAt) {
+        /* 서버의 수정 시각이 내가 마지막으로 본 값과 같을 때만 저장 */
+        result = await sb.from("board_state")
+            .update(row)
+            .eq("user_id", user.id)
+            .eq("updated_at", cloudKnownUpdatedAt)
+            .select("updated_at");
 
-    const { error } =
-        await sb
-            .from("board_state")
-            .upsert(
-                {
-                    user_id: user.id,
-                    title: title,
-                    tasks: buildCloudTasksPayload(),
-                    updated_at:
-                        new Date().toISOString()
-                },
-                {
-                    onConflict: "user_id"
-                }
-            );
+        if (!result.error && (!result.data || result.data.length === 0)) {
+            handleCloudConflict();
+            alert("다른 기기에서 업무보드가 먼저 수정되었습니다." + String.fromCharCode(10) +
+                  "이 화면의 변경 내용은 저장되지 않았습니다." + String.fromCharCode(10) +
+                  "[새로고침] 후 다시 작업해 주세요.");
+            return;
+        }
+    } else {
+        result = await sb.from("board_state")
+            .upsert({ user_id: user.id, ...row }, { onConflict: "user_id" })
+            .select("updated_at");
+    }
 
-
-    if (error) {
-
-        console.error(
-            "클라우드 저장 오류:",
-            error
-        );
-
-        setCloudSyncStatus(
-            "error",
-            "☁ 저장 실패"
-        );
-
+    if (result.error) {
+        console.error("클라우드 저장 오류:", result.error);
+        setCloudSyncStatus("error", "☁ 저장 실패");
         return;
     }
 
+    cloudKnownUpdatedAt =
+        (result.data && result.data[0] && result.data[0].updated_at) || nowIso;
 
-    setCloudSyncStatus(
-        "synced",
-        "☁ 동기화 완료"
-    );
+    setCloudSyncStatus("synced", "☁ 동기화 완료");
 }
+
+/* 화면으로 돌아왔을 때 다른 기기의 변경 여부를 미리 확인 */
+document.addEventListener("visibilitychange", async function () {
+    if (document.visibilityState !== "visible" || !cloudReady || cloudConflict || cloudSaveTimer || !cloudKnownUpdatedAt) {
+        return;
+    }
+
+    try {
+        const { data: { user } } = await sb.auth.getUser();
+        if (!user) return;
+
+        const { data, error } = await sb.from("board_state")
+            .select("updated_at")
+            .eq("user_id", user.id)
+            .maybeSingle();
+
+        if (error || !data) return;
+
+        if (Date.parse(data.updated_at) !== Date.parse(cloudKnownUpdatedAt)) {
+            handleCloudConflict();
+        }
+    } catch (e) {
+        console.warn("변경 여부 확인 실패:", e);
+    }
+});
     
     
     /* ========================================================
@@ -5455,7 +5470,7 @@ async function saveCloudBoard() {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `업무보드_백업_${new Date().toISOString().slice(0,10)}.json`;
+        a.download = `업무보드_백업_${getLocalDateStr()}.json`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -6924,7 +6939,14 @@ async function saveCloudBoard() {
     /* ========================================================
        4. D-Day 계산
     ======================================================== */
-    function getDDay(dateStr) {
+    function getLocalDateStr() {
+  var d = new Date();
+  var m = String(d.getMonth() + 1);
+  var day = String(d.getDate());
+  return d.getFullYear() + "-" + (m.length < 2 ? "0" + m : m) + "-" + (day.length < 2 ? "0" + day : day);
+}
+
+function getDDay(dateStr) {
       if (!dateStr) return { text: "기한 미지정", className: "d-day-normal" };
       const today = new Date();
       today.setHours(0, 0, 0, 0);
@@ -7517,7 +7539,7 @@ async function saveCloudBoard() {
        6. 실시간 데이터 조작 핸들러
     ======================================================== */
     function addNewBlankTask() {
-      const todayStr = new Date().toISOString().split('T')[0];
+      const todayStr = getLocalDateStr();
       const newTask = {
         id: "task_" + Date.now(),
         title: "새 업무명 (터치하여 수정)",
@@ -9054,7 +9076,7 @@ function downloadStorageAuditReport(rows) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "Storage_파일대조_보고서_" + new Date().toISOString().slice(0, 10) + ".csv";
+    link.download = "Storage_파일대조_보고서_" + getLocalDateStr() + ".csv";
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -9368,6 +9390,27 @@ async function auditStorageFiles(button) {
   btn.textContent = "🧹 미참조 정리";
   btn.addEventListener("click", openCleanup);
   if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(btn, anchor.nextSibling);
+})();</script>
+<script>(function () {
+  var anchor = document.getElementById("orphanCleanupBtn") || document.getElementById("storageAuditBtn");
+  if (!anchor || !anchor.parentNode) return;
+  var NL = String.fromCharCode(10);
+  function make(id, text, title, handler) {
+    var b = document.createElement("button");
+    b.className = "btn-refresh";
+    b.type = "button";
+    b.id = id;
+    b.title = title;
+    b.textContent = text;
+    b.addEventListener("click", handler);
+    return b;
+  }
+  var exportBtn = make("backupExportBtn", "💾 백업", "업무·자료보관함 기록 전체를 파일로 저장합니다 (첨부파일 본문은 제외)", function () { handleExportClick(); });
+  var importBtn = make("backupImportBtn", "♻ 복원", "백업 파일로 업무·자료보관함 기록을 복원합니다", function () {
+    if (confirm("백업 파일로 복원하면 현재 업무보드 기록이 백업 시점의 내용으로 바뀝니다." + NL + "첨부파일 본문은 바뀌지 않습니다." + NL + NL + "진행할까요?")) handleImportClick();
+  });
+  anchor.parentNode.insertBefore(importBtn, anchor.nextSibling);
+  anchor.parentNode.insertBefore(exportBtn, anchor.nextSibling);
 })();</script>
 </body>
 </html>
